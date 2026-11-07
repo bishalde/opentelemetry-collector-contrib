@@ -145,10 +145,11 @@ func (r *oneReadEOFReader) Read(p []byte) (n int, err error) {
 
 func TestScannerGzip(t *testing.T) {
 	testCases := []struct {
-		name     string
-		reader   io.Reader
-		expected [][]byte
-		wantPos  int64
+		name        string
+		reader      io.Reader
+		holdPartial bool
+		expected    [][]byte
+		wantPos     int64
 	}{
 		{
 			name:    "flushes unterminated token at EOF",
@@ -156,6 +157,15 @@ func TestScannerGzip(t *testing.T) {
 			wantPos: int64(len("last-line-without-delimiter")),
 			expected: [][]byte{
 				[]byte("last-line-without-delimiter"),
+			},
+		},
+		{
+			name:        "holds unterminated token at EOF of an incomplete stream",
+			reader:      bytes.NewReader([]byte("a\npartial-li")),
+			holdPartial: true,
+			wantPos:     int64(len("a\n")),
+			expected: [][]byte{
+				[]byte("a"),
 			},
 		},
 		{
@@ -187,6 +197,7 @@ func TestScannerGzip(t *testing.T) {
 				0, simpleSplit([]byte("\n")),
 				true,
 			)
+			s.HoldPartialAtEOF(func() bool { return tc.holdPartial })
 
 			var got [][]byte
 			for s.Scan() {

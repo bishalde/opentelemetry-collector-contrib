@@ -18,6 +18,7 @@ const DefaultBufferSize = 16 * 1024
 type Scanner struct {
 	pos int64
 	*bufio.Scanner
+	holdPartialAtEOF func() bool
 }
 
 // New creates a new positional scanner
@@ -36,7 +37,9 @@ func New(r io.Reader, maxLogSize int, buf []byte, startOffset int64, splitFunc b
 			advance, token, err = splitFunc(data, atEOF)
 			// flush data if there are no more tokens but there is still data left
 			// this is because gzip reader reads the entire compressed stream in one go
-			if advance == 0 && token == nil && atEOF && len(data) > 0 {
+			// unless the stream is known to be incomplete, in which case the rest of the
+			// data will be read once more of the stream is available.
+			if advance == 0 && token == nil && atEOF && len(data) > 0 && !s.holdPartial() {
 				advance = len(data)
 				token = data
 			}
@@ -47,6 +50,17 @@ func New(r io.Reader, maxLogSize int, buf []byte, startOffset int64, splitFunc b
 	}
 	s.Split(scanFunc)
 	return s
+}
+
+// HoldPartialAtEOF sets a function reporting whether data left at EOF without a
+// complete token should be kept for a later read instead of being flushed. It only
+// affects gzip scanners, which otherwise flush remaining data at EOF.
+func (s *Scanner) HoldPartialAtEOF(hold func() bool) {
+	s.holdPartialAtEOF = hold
+}
+
+func (s *Scanner) holdPartial() bool {
+	return s.holdPartialAtEOF != nil && s.holdPartialAtEOF()
 }
 
 // Pos returns the current position of the scanner

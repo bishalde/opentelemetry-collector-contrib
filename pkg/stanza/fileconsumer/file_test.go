@@ -1637,6 +1637,49 @@ func TestReadGzipCompressedLogsFromEnd(t *testing.T) {
 	sink.ExpectToken(t, []byte("testlog4"))
 }
 
+// TestReadGzipStreamStillBeingWritten tests that a gzip file polled while its single stream
+// is still being written is read to the end once the stream is complete, without losing or
+// duplicating lines. See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/51923
+func TestReadGzipStreamStillBeingWritten(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	cfg := NewConfig().includeDir(tempDir).withGzip()
+	cfg.StartAt = "beginning"
+	operator, sink := testManager(t, cfg)
+
+	temp := filetest.OpenTempWithPattern(t, tempDir, "*.gz")
+	writer := gzip.NewWriter(temp)
+
+	// Flush makes the lines decodable without writing the gzip trailer,
+	// so the stream on disk is valid but incomplete.
+	writeAndFlush := func(t *testing.T, content string) {
+		_, err := writer.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, writer.Flush())
+	}
+
+	writeAndFlush(t, "testlog1\ntestlog2\n")
+	operator.poll(t.Context())
+	sink.ExpectTokens(t, []byte("testlog1"), []byte("testlog2"))
+
+	// A line cut off at the end of the available data is held until it is complete.
+	writeAndFlush(t, "testlog3\ntest")
+	operator.poll(t.Context())
+	sink.ExpectToken(t, []byte("testlog3"))
+
+	// Complete the stream; only the remaining line is emitted, whole.
+	_, err := writer.Write([]byte("log4\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	operator.poll(t.Context())
+	sink.ExpectToken(t, []byte("testlog4"))
+
+	// Once the stream is complete, further polls emit nothing.
+	operator.poll(t.Context())
+	sink.ExpectNoCalls(t)
+}
+
 func TestArchive(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Time sensitive tests disabled for now on Windows. See https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/32715#issuecomment-2107737828")

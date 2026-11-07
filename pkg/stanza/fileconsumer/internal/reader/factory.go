@@ -124,7 +124,7 @@ func (f *Factory) NewReaderFromMetadata(file *os.File, m *Metadata) (r *Reader, 
 			// from byte 0 and skip that many decompressed bytes so we only emit
 			// new lines.
 			if m.FileType == "" && newFileType == gzipExtension {
-				r.decompressedBytesToSkip = m.Offset
+				r.DecompressedBytesToSkip = m.Offset
 			}
 			// Zero the persisted offset so that if ReadToEnd is skipped (e.g. due to
 			// context cancellation) and Close() is called immediately, the saved

@@ -39,6 +39,13 @@ type Metadata struct {
 	FileType         string
 	TruncateSkipping bool
 
+	// DecompressedBytesToSkip is the number of bytes of the decompressed gzip stream
+	// starting at Offset that have already been consumed. It is set when a plaintext
+	// file is compressed, and when a gzip stream is read before it is complete, so the
+	// next read resumes from a valid gzip header instead of the middle of the stream.
+	// It is kept in memory between polls and is not persisted in checkpoints.
+	DecompressedBytesToSkip int64
+
 	// LastObservedPath and LastObservedMtime are used by the
 	// skip_unmodified_files config option to skip re-opening and
 	// re-fingerprinting a file whose path+mtime is unchanged since the last
@@ -71,11 +78,9 @@ type Reader struct {
 	acquireFSLock          bool
 	fileCacheAdvise        bool
 	maxBatchSize           int
-	// decompressedBytesToSkip tracks the number of bytes in a decompressed stream
-	// that have already been consumed. When a plaintext file is compressed,
-	// the gzip file must be decompressed from byte 0, and this value is used to skip
-	// past previously processed content so only new lines are emitted.
-	decompressedBytesToSkip int64
+	// gzipStreamIncomplete is set when the gzip stream ended before its trailer,
+	// meaning the file is still being written.
+	gzipStreamIncomplete bool
 }
 
 // ReadToEnd will read until the end of the file
@@ -90,8 +95,8 @@ func (r *Reader) ReadToEnd(ctx context.Context) {
 	// completed is false when reading was interrupted by a canceled context before the end of the file.
 	completed := true
 	if r.compression == "gzip" || (r.compression == "auto" && r.FileType == gzipExtension) {
-		// createGzipReader resets decompressedBytesToSkip, so capture the state before calling it.
-		startOffset, startRecordNum, startSkip := r.Offset, r.RecordNum, r.decompressedBytesToSkip
+		// createGzipReader resets DecompressedBytesToSkip, so capture the state before calling it.
+		startOffset, startRecordNum, startSkip := r.Offset, r.RecordNum, r.DecompressedBytesToSkip
 		currentEOF, err := r.createGzipReader()
 		if err != nil {
 			return
@@ -101,7 +106,15 @@ func (r *Reader) ReadToEnd(ctx context.Context) {
 		// if reading was interrupted by shutdown, roll back to re-read the whole chunk instead of skipping it.
 		defer func() {
 			if !completed {
-				r.Offset, r.RecordNum, r.decompressedBytesToSkip = startOffset, startRecordNum, startSkip
+				r.Offset, r.RecordNum, r.DecompressedBytesToSkip = startOffset, startRecordNum, startSkip
+				return
+			}
+			if r.gzipStreamIncomplete {
+				// The stream is still being written, so currentEOF points into the middle of it.
+				// Stay at the start of the stream and skip what was consumed on the next read.
+				// Offset advanced by the decompressed length of the consumed tokens.
+				r.DecompressedBytesToSkip = startSkip + (r.Offset - startOffset)
+				r.Offset = startOffset
 				return
 			}
 			r.Offset = currentEOF
@@ -146,14 +159,11 @@ func (r *Reader) createGzipReader() (int64, error) {
 	}
 	currentEOF := info.Size()
 
-	// Determine starting position of compressed file. When a plaintext file has been
-	// compressed, the entire .gz file is a new byte stream and must be
-	// decompressed from byte 0. decompressedBytesToSkip holds the number of bytes
-	// already-consumed in the uncompressed stream to discard.
+	// Offset is always the start of a gzip stream. When a plaintext file has been
+	// compressed, Offset is 0 and the entire .gz file is a new byte stream. When a
+	// stream was read before it was complete, Offset is that stream's start.
+	// DecompressedBytesToSkip holds the number of already-consumed decompressed bytes to discard.
 	compressedStart := r.Offset
-	if r.decompressedBytesToSkip > 0 {
-		compressedStart = 0
-	}
 
 	// use a gzip Reader with an underlying SectionReader to pick up at the last
 	// offset of a gzip compressed file
@@ -166,21 +176,40 @@ func (r *Reader) createGzipReader() (int64, error) {
 	}
 
 	// Skip past already-consumed decompressed bytes so only new lines are processed.
-	if r.decompressedBytesToSkip > 0 {
-		if _, err := io.CopyN(io.Discard, gzipReader, r.decompressedBytesToSkip); err != nil {
+	if r.DecompressedBytesToSkip > 0 {
+		if _, err := io.CopyN(io.Discard, gzipReader, r.DecompressedBytesToSkip); err != nil {
 			r.set.Logger.Error("failed to skip already-consumed decompressed bytes", zap.Error(err))
 			return 0, err
 		}
-		r.decompressedBytesToSkip = 0
+		r.DecompressedBytesToSkip = 0
 	}
-	r.reader = gzipReader
+	r.gzipStreamIncomplete = false
+	r.reader = &incompleteGzipReader{reader: gzipReader, incomplete: &r.gzipStreamIncomplete}
 	return currentEOF, nil
+}
+
+// incompleteGzipReader reports the end of a gzip stream that is missing its trailer as
+// io.EOF, so the available lines are read like a plaintext file that is still being
+// written, and records that the stream is incomplete.
+type incompleteGzipReader struct {
+	reader     io.Reader
+	incomplete *bool
+}
+
+func (g *incompleteGzipReader) Read(p []byte) (int, error) {
+	n, err := g.reader.Read(p)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		*g.incomplete = true
+		return n, io.EOF
+	}
+	return n, err
 }
 
 func (r *Reader) readHeader(ctx context.Context) (doneReadingFile bool) {
 	bufPtr := r.getBufPtrFromPool()
 	defer r.bufPool.Put(bufPtr)
 	s := scanner.New(r, r.maxLogSize, *bufPtr, r.Offset, r.headerSplitFunc, r.FileType == gzipExtension)
+	s.HoldPartialAtEOF(func() bool { return r.gzipStreamIncomplete })
 
 	// Read the tokens from the file until no more header tokens are found or the end of file is reached.
 	for {
@@ -254,6 +283,7 @@ func (r *Reader) readContents(ctx context.Context) (completed bool) {
 		buf = make([]byte, 0, r.TokenLenState.MinimumLength+1)
 	}
 	s := scanner.New(r, r.maxLogSize, buf, r.Offset, r.contentSplitFunc, r.FileType == gzipExtension)
+	s.HoldPartialAtEOF(func() bool { return r.gzipStreamIncomplete })
 
 	tokenBodies := make([][]byte, r.maxBatchSize)
 	tokenOffsets := make([]int64, r.maxBatchSize+1)

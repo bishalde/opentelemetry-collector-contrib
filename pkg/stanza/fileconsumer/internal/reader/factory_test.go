@@ -251,7 +251,7 @@ func TestNewReaderFromMetadataConcurrentAccess(t *testing.T) {
 // fingerprint matching succeeds because the decompressed content of the .gz begins with
 // the same bytes as the original plaintext fingerprint. However, the file format has
 // changed. NewReaderFromMetadata must re-detect the file type, store the old plaintext
-// offset as decompressedBytesToSkip, and zero the persisted offset. createGzipReader
+// offset as DecompressedBytesToSkip, and zero the persisted offset. createGzipReader
 // then decompresses from byte 0 and discards the already-consumed bytes, so only new
 // content is emitted — no corruption and no duplicate log entries.
 func TestNewReaderFromMetadataAfterCompression(t *testing.T) {
@@ -306,12 +306,12 @@ func TestNewReaderFromMetadataAfterCompression(t *testing.T) {
 	require.NoError(t, err)
 
 	// FileType must be updated and Offset must be zeroed (the stale plaintext
-	// value is moved into decompressedBytesToSkip, not kept as Offset).
+	// value is moved into DecompressedBytesToSkip, not kept as Offset).
 	assert.Equal(t, ".gz", newReader.FileType, "FileType must be updated to .gz after compression")
 	assert.Equal(t, int64(0), newReader.Offset, "Offset must be zeroed when transitioning from plaintext to gzip")
 
 	// ReadToEnd must correctly decode only the new lines without corruption or duplicates.
-	// The decompressedBytesToSkip mechanism decompresses from byte 0 and discards the
+	// The DecompressedBytesToSkip mechanism decompresses from byte 0 and discards the
 	// bytes for lines 1-2 that were already consumed from the plaintext file.
 	newReader.ReadToEnd(t.Context())
 	sink.ExpectTokens(t, []byte(lines[2]), []byte(lines[3]))
