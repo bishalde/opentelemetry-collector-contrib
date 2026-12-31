@@ -146,6 +146,7 @@ func TestScraper(t *testing.T) {
 			expectedMetrics, err := golden.ReadMetrics(expectedFile)
 			require.NoError(t, err)
 			cfg := &Config{
+				MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 				Targets: []*confignet.TCPAddrConfig{
 					{
 						Endpoint: "127.0.0.1:8080",
@@ -175,6 +176,33 @@ func TestScraper(t *testing.T) {
 			)
 		})
 	}
+}
+
+func TestScraper_DisabledMetric(t *testing.T) {
+	s := newTCPServer("127.0.0.1", "0")
+	endpoint := s.runTCPServer(t)
+	defer s.shutdown()
+
+	cfg := newDefaultConfig().(*Config)
+	cfg.Targets = []*confignet.TCPAddrConfig{
+		{
+			Endpoint: endpoint,
+			DialerConfig: confignet.DialerConfig{
+				Timeout: 3 * time.Second,
+			},
+		},
+	}
+	cfg.MetricsBuilderConfig.Metrics.TcpcheckDuration.Enabled = false
+
+	scraper := newScraper(cfg, receivertest.NewNopSettings(metadata.Type))
+	actualMetrics, err := scraper.scrape(t.Context())
+	require.NoError(t, err)
+
+	var names []string
+	for _, m := range actualMetrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().All() {
+		names = append(names, m.Name())
+	}
+	require.Equal(t, []string{"tcpcheck.status"}, names)
 }
 
 func TestScraper_TCPErrorMetrics(t *testing.T) {
@@ -389,6 +417,7 @@ func TestScraper_MultipleEndpoints_ErrorSum(t *testing.T) {
 	}
 
 	cfg := &Config{
+		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
 		Targets: []*confignet.TCPAddrConfig{
 			{
 				Endpoint: endpoints[0],
