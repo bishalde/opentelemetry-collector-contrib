@@ -1308,6 +1308,28 @@ var standardTests = []metricsTransformTest{
 		},
 	},
 	{
+		name: "combine_optional_submatch",
+		transforms: []internalTransform{
+			{
+				MetricIncludeFilter: internalFilterRegexp{include: regexp.MustCompile(`^http\.requests(?:\.(?P<speed>slow|fast))?$`)},
+				Action:              Combine,
+				NewName:             "new",
+				AggregationType:     aggregateutil.Sum,
+			},
+		},
+		in: []pmetric.Metric{
+			metricBuilder(pmetric.MetricTypeGauge, "http.requests").addIntDatapoint(1, 1, 1).build(),
+			metricBuilder(pmetric.MetricTypeGauge, "http.requests.slow").addIntDatapoint(1, 1, 2).build(),
+		},
+		out: []pmetric.Metric{
+			// only the second data point has the "speed" attribute
+			builder{
+				metric: metricBuilder(pmetric.MetricTypeGauge, "new").addIntDatapoint(1, 1, 1).build(),
+				attrs:  []string{"speed"},
+			}.addIntDatapoint(1, 1, 2, "slow").build(),
+		},
+	},
+	{
 		name: "combine_aggregate",
 		transforms: []internalTransform{
 			{

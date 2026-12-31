@@ -443,6 +443,10 @@ func combine(transform internalTransform, metrics pmetric.MetricSlice) pmetric.M
 		if len(submatches) > 0 {
 			rangeDataPointAttributes(metric, func(m pcommon.Map) bool {
 				for i := 1; i < len(submatches)/2; i++ {
+					// the index is -1 if the group did not take part in the match
+					if submatches[2*i] < 0 {
+						continue
+					}
 					submatch := metric.Name()[submatches[2*i]:submatches[2*i+1]]
 					submatch = replaceCaseOfSubmatch(transform.SubmatchCase, submatch)
 					if submatch != "" {
