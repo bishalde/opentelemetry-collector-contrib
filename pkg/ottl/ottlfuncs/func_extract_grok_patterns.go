@@ -83,11 +83,16 @@ func extractGrokPatterns[K any](target, pattern ottl.StringGetter[K], nco ottl.O
 	}
 
 	return func(ctx context.Context, tCtx K) (any, error) {
+		g := g
 		if !compiled {
 			patternVal, err := pattern.Get(ctx, tCtx)
 			if err != nil {
 				return nil, err
 			}
+			// Compile stores its result in the Grok object, so concurrent evaluations must not share one.
+			// A shallow copy is enough because Compile only reads the pattern definitions map.
+			local := *g
+			g = &local
 			err = g.Compile(patternVal, namedCapturesOnly)
 			if err != nil {
 				return nil, fmt.Errorf(invalidRegexErrMsg, "ExtractGrokPatterns", patternVal, err)

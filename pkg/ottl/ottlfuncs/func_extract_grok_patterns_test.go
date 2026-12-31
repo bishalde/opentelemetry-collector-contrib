@@ -5,6 +5,7 @@ package ottlfuncs
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -134,6 +135,52 @@ func Test_extractGrokPatterns_patterns(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_extractGrokPatterns_dynamic_pattern_concurrent(t *testing.T) {
+	type record struct {
+		pattern string
+		want    map[string]any
+	}
+	records := []record{
+		{pattern: "%{NUMBER:first:int}", want: map[string]any{"first": int64(42)}},
+		{pattern: "%{NUMBER:second:float}", want: map[string]any{"second": float64(42)}},
+		{pattern: "%{NUMBER:third}", want: map[string]any{"third": "42"}},
+	}
+
+	// The target is read after the pattern is compiled. Waiting here until every evaluation
+	// has compiled its pattern makes them overlap on every run.
+	var compiled sync.WaitGroup
+	compiled.Add(len(records))
+	target := &ottl.StandardStringGetter[record]{
+		Getter: func(context.Context, record) (any, error) {
+			compiled.Done()
+			compiled.Wait()
+			return "42", nil
+		},
+	}
+	pattern := &ottl.StandardStringGetter[record]{
+		Getter: func(_ context.Context, r record) (any, error) {
+			return r.pattern, nil
+		},
+	}
+	exprFunc, err := extractGrokPatterns(target, pattern, ottl.NewTestingOptional(true), ottl.Optional[[]string]{})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for _, r := range records {
+		wg.Go(func() {
+			result, err := exprFunc(t.Context(), r)
+			if !assert.NoError(t, err) {
+				return
+			}
+			resultMap, ok := result.(pcommon.Map)
+			if assert.True(t, ok) {
+				assert.Equal(t, r.want, resultMap.AsRaw())
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func Test_extractGrokPatterns_validation(t *testing.T) {
