@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	alsv3 "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
 	"go.opentelemetry.io/collector/component"
@@ -61,8 +62,18 @@ func (r *alsReceiver) startGRPCServer(ctx context.Context, host component.Host) 
 	return nil
 }
 
-func (r *alsReceiver) Shutdown(_ context.Context) error {
+func (r *alsReceiver) Shutdown(ctx context.Context) error {
 	if r.serverGRPC != nil {
+		// Envoy keeps its access log stream open, so GracefulStop would wait until Envoy disconnects.
+		// Give it a second to finish, then force the stop.
+		stopCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		stop := context.AfterFunc(stopCtx, func() {
+			r.settings.Logger.Info("GRPC server couldn't stop gracefully in time. Doing force stop.")
+			r.serverGRPC.Stop()
+		})
+		defer stop()
+
 		r.serverGRPC.GracefulStop()
 	}
 

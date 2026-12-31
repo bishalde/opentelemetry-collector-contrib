@@ -28,7 +28,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/envoyalsreceiver/internal/metadata"
 )
 
-func startGRPCServer(t *testing.T) (*grpc.ClientConn, *consumertest.LogsSink) {
+func startGRPCServer(t *testing.T) (*alsReceiver, *grpc.ClientConn, *consumertest.LogsSink) {
 	config := &Config{
 		ServerConfig: configgrpc.ServerConfig{
 			NetAddr: confignet.AddrConfig{
@@ -48,12 +48,12 @@ func startGRPCServer(t *testing.T) (*grpc.ClientConn, *consumertest.LogsSink) {
 
 	conn, err := grpc.NewClient(config.ServerConfig.NetAddr.Endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
-	return conn, sink
+	return lr, conn, sink
 }
 
 func TestLogs(t *testing.T) {
 	// Start grpc server
-	conn, sink := startGRPCServer(t)
+	_, conn, sink := startGRPCServer(t)
 	defer func() {
 		_ = conn.Close()
 	}()
@@ -175,6 +175,48 @@ func TestLogs(t *testing.T) {
 				return false
 			}, 5*time.Second, 100*time.Millisecond)
 		})
+	}
+}
+
+func TestShutdownWithOpenStream(t *testing.T) {
+	lr, conn, sink := startGRPCServer(t)
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	client, err := alsv3.NewAccessLogServiceClient(conn).StreamAccessLogs(t.Context())
+	require.NoError(t, err)
+
+	err = client.Send(&alsv3.StreamAccessLogsMessage{
+		LogEntries: &alsv3.StreamAccessLogsMessage_HttpLogs{
+			HttpLogs: &alsv3.StreamAccessLogsMessage_HTTPAccessLogEntries{
+				LogEntry: []*alsdata.HTTPAccessLogEntry{
+					{
+						CommonProperties: &alsdata.AccessLogCommon{
+							StartTime: timestamppb.Now(),
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// Wait until the server is handling the stream, which the client then leaves open.
+	require.Eventually(t, func() bool {
+		return sink.LogRecordCount() == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- lr.Shutdown(t.Context())
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Shutdown did not return while a client stream was open")
 	}
 }
 
